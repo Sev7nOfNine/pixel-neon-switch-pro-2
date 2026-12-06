@@ -123,7 +123,7 @@ pub fn pad_message(slot: u8, counter: u32, p: &PadData, micros: u64) -> Vec<u8> 
 impl Server {
     pub fn start() -> Option<Arc<Server>> {
         let sock = UdpSocket::bind(("127.0.0.1", PORT)).ok()?;
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+        // No read timeout: the listener sleeps until an emulator talks (it woke 4 times a second).
         let id = std::process::id() ^ 0x5049_584C;
         let s = Arc::new(Server { sock, id, counter: AtomicU32::new(0), clients: Mutex::new(HashMap::new()), pads: Mutex::new([None; 4]) });
         let s2 = s.clone();

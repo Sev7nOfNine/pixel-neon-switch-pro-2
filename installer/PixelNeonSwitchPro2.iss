@@ -4,7 +4,7 @@
 
 #define AppName "Pixel Neon Switch Pro 2"
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 #define AppExe "pixel-neon-switch-pro-2.exe"
 #define Build "..\app\target\release"

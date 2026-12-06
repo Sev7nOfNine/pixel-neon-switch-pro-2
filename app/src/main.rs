@@ -84,7 +84,6 @@ fn main() -> eframe::Result<()> {
     // --autostart is the flag of the first builds, still understood.
     let by_windows = argv.iter().any(|a| a == "--tray" || a == "--autostart");
     let minimized = by_windows && !headless;
-    ui::START_HIDDEN.store(minimized, std::sync::atomic::Ordering::SeqCst);
     ui::TRAY_BOOT.store(minimized, std::sync::atomic::Ordering::SeqCst);
     // An older Run entry has no --autostart: write it again with the flag and this exe's path.
     if !headless && win::autostart_on() {
@@ -120,15 +119,57 @@ fn main() -> eframe::Result<()> {
             vb = vb.with_window_level(egui::WindowLevel::AlwaysOnBottom);
         }
     }
-    // 4x multisampling: the thin neon lines of the controllers stay smooth.
-    let options = eframe::NativeOptions { viewport: vb, multisampling: 4, ..Default::default() };
-    let sh2 = sh.clone();
-    let r = eframe::run_native("Pixel Neon Switch Pro 2", options, Box::new(move |cc| {
-        if minimized {
-            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    use std::sync::atomic::Ordering::SeqCst;
+    // The clock icon lives on this thread for the whole run; the window comes and goes
+    // (ui.rs, "the clock icon, without a window"). Near the clock: no window at all, 0 %.
+    ui::MAIN_TID.store(win::current_thread_id(), SeqCst);
+    if !headless {
+        ui::tray_sync(sh.st.lock().unwrap().cfg.tray || minimized, &sh);
+        // --quitter from the installer, and a second start asking for the window.
+        let sh3 = sh.clone();
+        std::thread::spawn(move || {
+            if win::wait_for_quit_request() {
+                ui::quit_app(&sh3);
+            }
+        });
+        let sh4 = sh.clone();
+        std::thread::spawn(move || {
+            while win::wait_for_show_request() {
+                ui::open_window(&sh4);
+            }
+        });
+    }
+    // Started by Windows: no window until Mel asks for it (only if the icon is really there).
+    let mut open_now = !(minimized && ui::tray_exists());
+    let mut r = Ok(());
+    loop {
+        if open_now {
+            // 4x multisampling: the thin neon lines of the controllers stay smooth.
+            let options = eframe::NativeOptions { viewport: vb.clone(), multisampling: 4, ..Default::default() };
+            let (sh2, shot2) = (sh.clone(), shot.clone());
+            r = eframe::run_native("Pixel Neon Switch Pro 2", options, Box::new(move |cc| Ok(Box::new(ui::App::new(cc, sh2, shot2)))));
+            // The window is gone: nobody to repaint.
+            *sh.ui_ctx.lock().unwrap() = None;
+            sh.hwnd.store(0, SeqCst);
         }
-        Ok(Box::new(ui::App::new(cc, sh2, shot)))
-    }));
+        if headless || r.is_err() || ui::QUIT.load(SeqCst) {
+            break;
+        }
+        // The close button quits, like Steady Frame (Mel, 05/12/2026). Only minimize keeps the icon.
+        if open_now && !ui::TO_TRAY.swap(false, SeqCst) {
+            break;
+        }
+        if !ui::tray_exists() {
+            break;
+        }
+        win::pump_messages_until(|| ui::OPEN.load(SeqCst) || ui::QUIT.load(SeqCst));
+        if ui::QUIT.load(SeqCst) {
+            break;
+        }
+        ui::OPEN.store(false, SeqCst);
+        open_now = true;
+    }
+    ui::tray_sync(false, &sh);
     sh.quit.store(true, std::sync::atomic::Ordering::SeqCst);
     let st = sh.st.lock().unwrap();
     if !headless {

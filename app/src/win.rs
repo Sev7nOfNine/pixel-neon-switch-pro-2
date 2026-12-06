@@ -229,10 +229,85 @@ mod imp {
         }
     }
 
-    /// Closes a running copy of the app by its window (even hidden near the clock) and waits up to
-    /// 8 s for it to end, so the installer can replace its files.
+    const QUIT_EVENT: &str = "Local\\PixelNeonSwitchPro2.Quit";
+    const SHOW_EVENT: &str = "Local\\PixelNeonSwitchPro2.Show";
+    const ONLY_ONE: &str = "Local\\PixelNeonSwitchPro2OnlyOne";
+
+    /// Blocks until a named event is set (auto-reset: once per ask). False if it can't be made.
+    /// The handle stays open for the whole run, so the event exists between two waits.
+    fn wait_event(cell: &'static std::sync::OnceLock<isize>, name: &str) -> bool {
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+        let h = *cell.get_or_init(|| unsafe { CreateEventW(std::ptr::null(), 0, 0, wide(name).as_ptr()) as isize });
+        h != 0 && unsafe { WaitForSingleObject(h as _, INFINITE) } == 0
+    }
+
+    /// Sets the running copy's named event; false when no copy listens.
+    fn set_event(name: &str) -> bool {
+        use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+        unsafe {
+            let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide(name).as_ptr());
+            if h.is_null() {
+                return false;
+            }
+            SetEvent(h);
+            CloseHandle(h);
+            true
+        }
+    }
+
+    /// The running copy: blocks until `--quitter` asks it to quit (the window may be gone).
+    pub fn wait_for_quit_request() -> bool {
+        static H: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        wait_event(&H, QUIT_EVENT)
+    }
+
+    /// The running copy: blocks until a second start asks for the window.
+    pub fn wait_for_show_request() -> bool {
+        static H: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+        wait_event(&H, SHOW_EVENT)
+    }
+
+    /// Wakes the main thread while it waits near the clock without a window.
+    pub fn wake_thread(tid: u32) {
+        unsafe {
+            PostThreadMessageW(tid, WM_NULL, 0, 0);
+        }
+    }
+
+    pub fn current_thread_id() -> u32 {
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+    }
+
+    /// Without a window, only the clock icon lives: its messages, until `done()`.
+    pub fn pump_messages_until(done: impl Fn() -> bool) {
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            while !done() {
+                if GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) <= 0 {
+                    break;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    /// Closes a running copy of the app and waits up to 8 s for it to end, so the installer can
+    /// replace its files. Since 1.1.0 the copy near the clock has no window: it hears an event;
+    /// an older copy still closes by its window.
     pub fn close_running(title: &str) {
-        use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+        use windows_sys::Win32::System::Threading::{OpenMutexW, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE};
+        if set_event(QUIT_EVENT) {
+            for _ in 0..80 {
+                let m = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide(ONLY_ONE).as_ptr()) };
+                if m.is_null() {
+                    return;
+                }
+                unsafe { CloseHandle(m) };
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            return;
+        }
         unsafe {
             let w = FindWindowW(std::ptr::null(), wide(title).as_ptr());
             if w.is_null() {
@@ -254,9 +329,20 @@ mod imp {
             return;
         }
         unsafe {
-            ShowWindow(hwnd as HWND, SW_RESTORE);
-            SetForegroundWindow(hwnd as HWND);
+            let h = hwnd as HWND;
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            if ex & WS_EX_TOOLWINDOW as isize != 0 {
+                // Back from the clock: the taskbar button comes back with the window.
+                ShowWindow(h, SW_HIDE);
+                SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !(WS_EX_TOOLWINDOW as isize));
+            }
+            ShowWindow(h, SW_RESTORE);
+            SetForegroundWindow(h);
         }
+    }
+
+    pub fn is_minimized(hwnd: isize) -> bool {
+        hwnd != 0 && unsafe { IsIconic(hwnd as HWND) } != 0
     }
 
     /// Both window icons from the theme's PNG: the small one (title bar) and the big one (taskbar,
@@ -373,10 +459,13 @@ mod imp {
                 return true;
             }
             if GetLastError() == 183 {
-                let w = FindWindowW(std::ptr::null(), wide("Pixel Neon Switch Pro 2").as_ptr());
-                if !w.is_null() {
-                    ShowWindow(w, SW_RESTORE);
-                    SetForegroundWindow(w);
+                // The first copy may have no window (near the clock): it opens one when asked.
+                if !set_event(SHOW_EVENT) {
+                    let w = FindWindowW(std::ptr::null(), wide("Pixel Neon Switch Pro 2").as_ptr());
+                    if !w.is_null() {
+                        ShowWindow(w, SW_RESTORE);
+                        SetForegroundWindow(w);
+                    }
                 }
                 return false;
             }
@@ -406,6 +495,20 @@ mod imp {
     }
     pub fn theme_title_bar(_h: isize, _c: u32, _b: u32, _t: u32, _l: bool) {}
     pub fn show_window(_h: isize) {}
+    pub fn wait_for_quit_request() -> bool {
+        false
+    }
+    pub fn wait_for_show_request() -> bool {
+        false
+    }
+    pub fn wake_thread(_tid: u32) {}
+    pub fn current_thread_id() -> u32 {
+        0
+    }
+    pub fn pump_messages_until(_done: impl Fn() -> bool) {}
+    pub fn is_minimized(_h: isize) -> bool {
+        false
+    }
     pub fn set_icons(_h: isize, _png: &[u8]) {}
     pub fn close_running(_title: &str) {}
     pub fn held_vks() -> Vec<u16> {

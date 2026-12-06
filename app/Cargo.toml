@@ -1,6 +1,6 @@
 [package]
 name = "pixel-neon-switch-pro-2"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Pixel Neon Switch Pro 2 - the Nintendo Switch 2 Pro Controller on Windows over Bluetooth"
 license = "GPL-3.0-only"
