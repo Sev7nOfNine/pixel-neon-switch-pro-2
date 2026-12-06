@@ -157,6 +157,15 @@ pub fn start(sh: Arc<Shared>) {
             }
         };
         let _ = watcher.SetScanningMode(BluetoothLEScanningMode::Active);
+        // Only Nintendo's adverts reach the app: Windows drops the phones, watches and the rest
+        // before waking us (the same test the handler makes, done by the radio stack).
+        if let Ok(md) = windows::Devices::Bluetooth::Advertisement::BluetoothLEManufacturerData::new() {
+            let _ = md.SetCompanyId(proto::NINTENDO_COMPANY);
+            let list = watcher.AdvertisementFilter().and_then(|f| f.Advertisement()).and_then(|a| a.ManufacturerData());
+            if let Ok(list) = list {
+                let _ = list.Append(&md);
+            }
+        }
         let sh2 = sh.clone();
         let handler = TypedEventHandler::<BluetoothLEAdvertisementWatcher, BluetoothLEAdvertisementReceivedEventArgs>::new(move |_, args| {
             let Some(args) = args.as_ref() else { return Ok(()) };

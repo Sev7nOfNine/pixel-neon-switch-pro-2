@@ -233,19 +233,67 @@ impl Writer for UsbWriter {
     }
 }
 
+/// Set by Windows when a HID device is plugged in (CM_Register_Notification).
+static ARRIVED: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(true), std::sync::Condvar::new());
+
+/// GUID_DEVINTERFACE_HID.
+const HID_INTERFACE: GUID = GUID::from_u128(0x4d1e55b2_f16f_11cf_88cb_001111000030);
+
+unsafe extern "system" fn on_device(_h: HCMNOTIFICATION, _ctx: *const core::ffi::c_void, action: CM_NOTIFY_ACTION, _data: *const CM_NOTIFY_EVENT_DATA, _size: u32) -> u32 {
+    if action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL {
+        *ARRIVED.0.lock().unwrap() = true;
+        ARRIVED.1.notify_one();
+    }
+    0
+}
+
+/// Windows tells us when a HID device arrives: no more listing every device each second.
+fn watch_arrivals() -> bool {
+    unsafe {
+        let mut f: CM_NOTIFY_FILTER = std::mem::zeroed();
+        f.cbSize = std::mem::size_of::<CM_NOTIFY_FILTER>() as u32;
+        f.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
+        f.u.DeviceInterface.ClassGuid = HID_INTERFACE;
+        let mut h: HCMNOTIFICATION = std::ptr::null_mut();
+        // The registration lives as long as the app.
+        CM_Register_Notification(&f, std::ptr::null(), Some(on_device), &mut h) == CR_SUCCESS
+    }
+}
+
 /// Watches for the Pro Controller 2 on a cable, sets it up and reads it until it's unplugged.
+/// It used to list every HID device each second (Mel, 06/12/2026: an app at rest must sleep);
+/// now it looks only when Windows says something was plugged in, and when WIRED USB is turned on.
 pub fn start(sh: Arc<Shared>) {
     std::thread::spawn(move || {
         let Ok(mut api) = hidapi::HidApi::new() else { return };
         let mut said_winusb = false;
+        let notified = watch_arrivals();
+        let mut was_on = false;
+        // After a plug-in, the controller can take a moment to open: a few more looks, a second apart.
+        let mut retry = 0u32;
         while !sh.quit.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(1000));
-            if !sh.st.lock().unwrap().cfg.wired_usb {
+            let plugged = {
+                let mut a = ARRIVED.0.lock().unwrap();
+                if !*a {
+                    let wait = if retry > 0 || !notified { 1 } else { 5 };
+                    a = ARRIVED.1.wait_timeout(a, Duration::from_secs(wait)).unwrap().0;
+                }
+                std::mem::replace(&mut *a, false) || !notified
+            };
+            let on = sh.st.lock().unwrap().cfg.wired_usb;
+            let turned_on = on && !was_on;
+            was_on = on;
+            if plugged {
+                retry = 4;
+            }
+            if !on || !(retry > 0 || turned_on) {
                 continue;
             }
+            retry = retry.saturating_sub(1);
             let _ = api.refresh_devices();
             let Some(info) = api.device_list().find(|d| d.vendor_id() == proto::NINTENDO_VID && d.product_id() == proto::PRO2 && d.interface_number() <= 0).cloned() else { continue };
             let Ok(dev) = api.open_path(info.path()) else { continue };
+            retry = 0;
             let bulk = Bulk::open();
             match &bulk {
                 Some(b) => {

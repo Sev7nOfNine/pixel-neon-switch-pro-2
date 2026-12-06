@@ -18,7 +18,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "1.1.0";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -69,18 +69,108 @@ pub struct App {
     applied_scale: i32,
     note: String,
     autostart: bool,
-    /// The icon in the notification area (MINIMIZE TO THE NOTIFICATION AREA).
-    tray: Option<tray_icon::TrayIcon>,
     /// The theme the icons were drawn in.
     icon_theme: usize,
 }
 
-/// Set by main when Windows starts the app with START MINIMIZED on.
-/// DISCONNECT from the tray menu, done by the next frame.
-pub static TRAY_DISCONNECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Started by Windows: the tray icon holds the window until Mel opens it once.
 pub static TRAY_BOOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub static START_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// ---------------------------------------------------------------- the clock icon, without a window
+// Near the clock the eframe window is closed for real, as in Pixel Neon Taskbar: a hidden one
+// waited forever for a frame and spun a core, and even minimized it drew once a second
+// (Mel, 06/12/2026: at rest, 0 %). The icon lives on the main thread; main.rs pumps its messages
+// while there is no window and opens a new window when asked.
+
+/// Minimize went to the clock: main.rs keeps the icon instead of quitting.
+pub static TO_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Asked while there is no window: open one.
+pub static OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Asked while there is no window: leave.
+pub static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The main thread, woken by a message when OPEN or QUIT is set.
+pub static MAIN_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+thread_local! {
+    static TRAY: std::cell::RefCell<Option<tray_icon::TrayIcon>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn tray_exists() -> bool {
+    TRAY.with(|t| t.borrow().is_some())
+}
+
+/// The window comes forward, or a new one opens (from the icon, the menu or a second start).
+pub fn open_window(sh: &Shared) {
+    TRAY_BOOT.store(false, Ordering::SeqCst);
+    let hwnd = sh.hwnd.load(Ordering::SeqCst);
+    if hwnd != 0 {
+        win::show_window(hwnd);
+    } else {
+        OPEN.store(true, Ordering::SeqCst);
+        win::wake_thread(MAIN_TID.load(Ordering::SeqCst));
+    }
+}
+
+/// Quit from the menu or from `--quitter`, with or without a window (settings saved by main.rs).
+pub fn quit_app(sh: &Shared) {
+    QUIT.store(true, Ordering::SeqCst);
+    let ctx = sh.ui_ctx.lock().unwrap().clone();
+    match ctx {
+        Some(c) => {
+            c.send_viewport_cmd(egui::ViewportCommand::Close);
+            c.request_repaint();
+        }
+        None => win::wake_thread(MAIN_TID.load(Ordering::SeqCst)),
+    }
+}
+
+/// Builds or removes the clock icon (main thread only).
+/// Right click: show, disconnect the controller (it goes to sleep), quit (Mel, 05/12/2026).
+pub fn tray_sync(want: bool, sh: &Arc<Shared>) {
+    if want == tray_exists() {
+        return;
+    }
+    if !want {
+        TRAY.with(|t| *t.borrow_mut() = None);
+        return;
+    }
+    let Ok(ic) = tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32) else { return };
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    let menu = Menu::new();
+    let _ = menu.append_items(&[
+        &MenuItem::with_id("show", "Show the window", true, None),
+        &MenuItem::with_id("disconnect", "Turn off the controller", true, None),
+        &PredefinedMenuItem::separator(),
+        &MenuItem::with_id("quit", "Quit", true, None),
+    ]);
+    let sh3 = sh.clone();
+    MenuEvent::set_event_handler(Some(move |e: MenuEvent| match e.id.0.as_str() {
+        "show" => open_window(&sh3),
+        "disconnect" => {
+            let mut st = sh3.st.lock().unwrap();
+            let addrs: Vec<u64> = st.ctrls.keys().copied().collect();
+            for a in addrs {
+                st.log_line(format!("{} disconnected from the tray menu", crate::engine::short_addr(a)));
+                st.remove_ctrl(a);
+            }
+            drop(st);
+            sh3.kick();
+            sh3.repaint();
+        }
+        "quit" => quit_app(&sh3),
+        _ => {}
+    }));
+    let built = tray_icon::TrayIconBuilder::new().with_tooltip("Pixel Neon Switch Pro 2").with_icon(ic).with_menu(Box::new(menu)).with_menu_on_left_click(false).build();
+    if let Ok(t) = built {
+        let sh2 = sh.clone();
+        tray_icon::TrayIconEvent::set_event_handler(Some(move |e: tray_icon::TrayIconEvent| {
+            if let tray_icon::TrayIconEvent::Click { button: tray_icon::MouseButton::Left, button_state: tray_icon::MouseButtonState::Up, .. } | tray_icon::TrayIconEvent::DoubleClick { .. } = e {
+                open_window(&sh2);
+            }
+        }));
+        TRAY.with(|c| *c.borrow_mut() = Some(t));
+    }
+}
 
 /// The icon drawn with magpie (05/12/2026), one per theme in Steady Frame's order, DUO colours.
 const ICONS: [&[u8]; 7] = [
@@ -267,7 +357,6 @@ impl App {
             applied_scale: scale,
             note: String::new(),
             autostart: win::autostart_on(),
-            tray: None,
             icon_theme: usize::MAX,
         }
     }
@@ -285,70 +374,26 @@ impl App {
         self.icon_theme = theme::index();
         win::set_icons(hwnd, ICONS[theme::index().min(ICONS.len() - 1)]);
         ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(egui::IconData { rgba: icon_rgba(64), width: 64, height: 64 }))));
-        if let Some(t) = &self.tray {
-            if let Ok(ic) = tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32) {
-                let _ = t.set_icon(Some(ic));
+        TRAY.with(|t| {
+            if let Some(t) = t.borrow().as_ref() {
+                if let Ok(ic) = tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32) {
+                    let _ = t.set_icon(Some(ic));
+                }
             }
-        }
+        });
     }
 
-    /// Minimized with MINIMIZE TO THE NOTIFICATION AREA on: the window leaves the taskbar and an
-    /// icon waits next to the clock; a click on it brings the window back.
+    /// Minimized with MINIMIZE TO THE NOTIFICATION AREA on: the window closes for real and only
+    /// the icon next to the clock stays; a click on it opens a new window (main.rs).
     fn tray_step(&mut self, ctx: &egui::Context, want: bool) {
         if self.shot.is_some() {
             return;
         }
-        let hwnd = self.sh.hwnd.load(Ordering::SeqCst);
-        if want && self.tray.is_none() {
-            if let Ok(ic) = tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32) {
-                // Right click: show, disconnect the controller (it goes to sleep), quit (Mel, 05/12/2026).
-                use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-                let menu = Menu::new();
-                let _ = menu.append_items(&[
-                    &MenuItem::with_id("show", "Show the window", true, None),
-                    &MenuItem::with_id("disconnect", "Turn off the controller", true, None),
-                    &PredefinedMenuItem::separator(),
-                    &MenuItem::with_id("quit", "Quit", true, None),
-                ]);
-                let c3 = ctx.clone();
-                MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-                    match e.id.0.as_str() {
-                        "show" => {
-                            win::show_window(hwnd);
-                            TRAY_BOOT.store(false, Ordering::SeqCst);
-                        }
-                        "disconnect" => TRAY_DISCONNECT.store(true, Ordering::SeqCst),
-                        "quit" => {
-                            // The window must be there to close normally (settings saved).
-                            win::show_window(hwnd);
-                            c3.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        _ => {}
-                    }
-                    c3.request_repaint();
-                }));
-                if let Ok(t) = tray_icon::TrayIconBuilder::new().with_tooltip("Pixel Neon Switch Pro 2").with_icon(ic).with_menu(Box::new(menu)).with_menu_on_left_click(false).build() {
-                    self.tray = Some(t);
-                    let c2 = ctx.clone();
-                    tray_icon::TrayIconEvent::set_event_handler(Some(move |e: tray_icon::TrayIconEvent| {
-                        if let tray_icon::TrayIconEvent::Click { button: tray_icon::MouseButton::Left, button_state: tray_icon::MouseButtonState::Up, .. } | tray_icon::TrayIconEvent::DoubleClick { .. } = e {
-                            win::show_window(hwnd);
-                            TRAY_BOOT.store(false, Ordering::SeqCst);
-                            c2.request_repaint();
-                        }
-                    }));
-                }
-            }
-        }
-        if !want && self.tray.is_some() {
-            self.tray = None;
-        }
+        tray_sync(want, &self.sh);
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
-        if want && minimized {
-            #[cfg(windows)]
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd as _, windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE);
-            }
+        if want && minimized && tray_exists() {
+            TO_TRAY.store(true, Ordering::SeqCst);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -939,6 +984,17 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // PNSP2_FPS=1: how many frames the window draws, written to the log every 5 s.
+        if std::env::var_os("PNSP2_FPS").is_some() {
+            static FPS: std::sync::OnceLock<std::sync::Mutex<(Instant, u32)>> = std::sync::OnceLock::new();
+            let mut f = FPS.get_or_init(|| std::sync::Mutex::new((Instant::now(), 0))).lock().unwrap();
+            f.1 += 1;
+            if f.0.elapsed() >= Duration::from_secs(5) {
+                let min = ctx.input(|i| i.viewport().minimized);
+                self.sh.log(format!("fps: {} frames in 5 s, minimized={min:?}", f.1));
+                *f = (Instant::now(), 0);
+            }
+        }
         self.screenshot_step(ctx);
         if theme::index() != self.applied_theme {
             let i = theme::index();
@@ -1027,27 +1083,6 @@ impl eframe::App for App {
             self.applied_top = Some(cfg.always_on_top);
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if cfg.always_on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal }));
         }
-        // Started by Windows with START MINIMIZED: once the window exists, minimize it for real
-        // (eframe's early Minimized command is lost); tray_step then hides it next to the clock.
-        if START_HIDDEN.load(Ordering::SeqCst) {
-            let hwnd = self.sh.hwnd.load(Ordering::SeqCst);
-            if hwnd != 0 {
-                START_HIDDEN.store(false, Ordering::SeqCst);
-                #[cfg(windows)]
-                unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd as _, windows_sys::Win32::UI::WindowsAndMessaging::SW_MINIMIZE);
-                }
-                ctx.request_repaint();
-            }
-        }
-        if TRAY_DISCONNECT.swap(false, Ordering::SeqCst) {
-            let mut st = self.sh.st.lock().unwrap();
-            let addrs: Vec<u64> = st.ctrls.keys().copied().collect();
-            for a in addrs {
-                st.log_line(format!("{} disconnected from the tray menu", crate::engine::short_addr(a)));
-                st.remove_ctrl(a);
-            }
-        }
         // At Windows start the app waits next to the clock even if minimize goes to the taskbar.
         self.tray_step(ctx, cfg.tray || TRAY_BOOT.load(Ordering::SeqCst));
         if cfg.ui_scale != self.applied_scale {
@@ -1084,6 +1119,12 @@ impl eframe::App for App {
                 }
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // The engine sleeps without a controller: a change of settings wakes it.
+        if changed {
+            self.sh.kick();
+        }
+        // Minimized or next to the clock, nobody looks: one frame a second is enough.
+        let away = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+        ctx.request_repaint_after(Duration::from_millis(if away { 1000 } else { 250 }));
     }
 }

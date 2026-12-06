@@ -72,7 +72,7 @@ Every game that supports a gamepad just works, with rumble coming back to the co
 ## Install
 
 1. Install **[ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest)** and restart if asked.
-2. Download `PixelNeonSwitchPro2-Setup-1.0.0.exe` from the **[latest release](https://github.com/Pixel-Neon-Lab/pixel-neon-switch-pro-2/releases/latest)** and run it.
+2. Download `PixelNeonSwitchPro2-Setup-1.1.0.exe` from the **[latest release](https://github.com/Pixel-Neon-Lab/pixel-neon-switch-pro-2/releases/latest)** and run it.
 3. Open Pixel Neon Switch Pro 2, then hold the small **sync button** on top of the controller until its lights run.
    The app pairs it and remembers it. Next time, any button wakes it up and it reconnects on its own.
 

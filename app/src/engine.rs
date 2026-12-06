@@ -6,6 +6,7 @@ use crate::cemu::{self, PadData};
 use crate::config::{self, Config, GyroMode, StickMode};
 use crate::proto::{self, Input, Kind, StickCal};
 use crate::vpad::{self, Emu, VState, VirtualPad};
+use crate::win;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -146,9 +147,14 @@ impl Shared {
         self.wake.1.notify_one();
     }
 
+    /// Every controller report asked for a frame (65 a second by Bluetooth, 250 by cable): now
+    /// 30 frames a second at most (egui keeps the earliest deadline), none while minimized.
     pub fn repaint(&self) {
+        if win::is_minimized(self.hwnd.load(Ordering::SeqCst)) {
+            return;
+        }
         if let Some(c) = self.ui_ctx.lock().unwrap().as_ref() {
-            c.request_repaint();
+            c.request_repaint_after(Duration::from_millis(33));
         }
     }
 
@@ -490,6 +496,8 @@ pub fn start(sh: Arc<Shared>) {
         let mut last_tick = Instant::now();
         let mut server: Option<Arc<cemu::Server>> = None;
         let mut hidden: Option<bool> = None;
+        // No controller and nothing pending: the loop sleeps until a report or the window wakes it.
+        let mut idle = false;
         loop {
             if sh.quit.load(Ordering::SeqCst) {
                 break;
@@ -498,7 +506,8 @@ pub fn start(sh: Arc<Shared>) {
                 // Wait for a report (or 4 ms at most, for rumble, gyro and the rest).
                 let mut w = sh.wake.0.lock().unwrap();
                 if !*w {
-                    w = sh.wake.1.wait_timeout(w, Duration::from_millis(4)).unwrap().0;
+                    let wait = if idle { Duration::from_secs(2) } else { Duration::from_millis(4) };
+                    w = sh.wake.1.wait_timeout(w, wait).unwrap().0;
                 }
                 *w = false;
             }
@@ -593,6 +602,7 @@ pub fn start(sh: Arc<Shared>) {
             }
             let players = st.players.clone();
             let pend = st.lat.pending.take();
+            idle = n == 0 && st.ctrls.is_empty() && !st.dirty_cfg && st.gyro_cal_until.is_none() && hidden == Some(want_hidden) && (!want_cemu || server.is_some());
             drop(st);
             if sh.headless {
                 continue;
