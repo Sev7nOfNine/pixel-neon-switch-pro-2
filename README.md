@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Pixel-Neon-Lab/pixel-neon-switch-pro-2/releases/latest"><img alt="Download" src="https://img.shields.io/github/v/release/Pixel-Neon-Lab/pixel-neon-switch-pro-2?label=download&color=ff4fd8"></a>
+  <a href="https://github.com/Sev7nOfNine/pixel-neon-switch-pro-2/releases/latest"><img alt="Download" src="https://img.shields.io/github/v/release/Sev7nOfNine/pixel-neon-switch-pro-2?label=download&color=ff4fd8"></a>
   <img alt="Windows 10 / 11" src="https://img.shields.io/badge/Windows-10%20%2F%2011-3de0d0">
   <img alt="Bluetooth LE" src="https://img.shields.io/badge/Bluetooth-LE-3de0d0">
   <img alt="Rust" src="https://img.shields.io/badge/made%20with-Rust-b77cff">
@@ -72,7 +72,7 @@ Every game that supports a gamepad just works, with rumble coming back to the co
 ## Install
 
 1. Install **[ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest)** and restart if asked.
-2. Download `PixelNeonSwitchPro2-Setup-1.1.0.exe` from the **[latest release](https://github.com/Pixel-Neon-Lab/pixel-neon-switch-pro-2/releases/latest)** and run it.
+2. Download `PixelNeonSwitchPro2-Setup-1.1.0.exe` from the **[latest release](https://github.com/Sev7nOfNine/pixel-neon-switch-pro-2/releases/latest)** and run it.
 3. Open Pixel Neon Switch Pro 2, then hold the small **sync button** on top of the controller until its lights run.
    The app pairs it and remembers it. Next time, any button wakes it up and it reconnects on its own.
 
